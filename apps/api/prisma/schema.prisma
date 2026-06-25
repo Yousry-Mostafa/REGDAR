@@ -1,0 +1,462 @@
+datasource db {
+  provider   = "postgresql"
+  url        = env("DATABASE_URL")
+  extensions = [pgvector(map: "vector")]
+}
+
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["postgresqlExtensions"]
+}
+
+enum Plan {
+  free
+  starter
+  growth
+  pro
+  enterprise
+}
+
+enum ObligationCategory {
+  Reporting
+  Data_Protection
+  Record_Retention
+  Employee_Rights
+  Financial_Controls
+  Operational_Controls
+  Security
+  Licensing
+  Other
+}
+
+enum Severity {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+enum ImpactLevel {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+enum ImpactStatus {
+  PENDING_REVIEW
+  APPROVED
+  REJECTED
+}
+
+model Organization {
+  id                   String   @id @default(uuid())
+  clerkOrgId           String   @unique
+  name                 String
+  plan                 Plan     @default(free)
+  jurisdictions        String[] @default([])         // ["EG", "UAE", "SA", "EU"]
+  storageUsed          Int      @default(0)          // storage consumed in bytes
+  stripeCustomerId     String?  @unique
+  stripeSubscriptionId String?
+  subscriptionStatus   String?  @default("free")
+  currentPeriodEnd     DateTime?
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+
+  users                User[]
+  documents            InternalDocument[]
+  assessments          ImpactAssessment[]
+  auditLogs            AuditLog[]
+  memberships          Membership[]
+  usageMetrics         UsageMetric[]
+  subscription         Subscription?
+  regulationSources    RegulationSource[]
+  regulationDismissals RegulationOrgDismissal[]
+  taskComments         TaskComment[]
+  notifications        Notification[]
+  reports              Report[]
+}
+
+model User {
+  id        String   @id @default(uuid())
+  clerkId   String   @unique
+  email     String
+  name      String
+  role      String   @default("member") // admin, compliance_officer, reviewer, member
+  orgId     String
+  org       Organization @relation(fields: [orgId], references: [id])
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  assignedTasks       RemediationTask[]
+  auditLogs           AuditLog[]
+  reviewedAssessments ImpactAssessment[] @relation("UserReviews")
+  memberships         Membership[]
+  notificationPreference NotificationPreference?
+  taskComments        TaskComment[]
+  notifications       Notification[]
+
+  @@index([orgId])
+}
+
+model Membership {
+  id        String   @id @default(uuid())
+  orgId     String
+  org       Organization @relation(fields: [orgId], references: [id])
+  userId    String
+  user      User     @relation(fields: [userId], references: [id])
+  role      String   @default("member")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([orgId, userId])
+  @@index([orgId])
+  @@index([userId])
+}
+
+model InternalDocument {
+  id              String   @id @default(uuid())
+  orgId           String
+  org             Organization @relation(fields: [orgId], references: [id])
+  name            String
+  type            String   // policy, contract, SOP, procedure, other
+  s3Key           String
+  s3Url           String
+  contentText     String?  @db.Text
+  extractionStatus String  @default("pending") // pending, processing, completed, failed
+  fileSize        Int
+  mimeType        String
+  version         Int      @default(1)
+  previousVersionId String?
+  isLatestVersion Boolean  @default(true)
+  previousVersion   InternalDocument?  @relation("DocumentVersions", fields: [previousVersionId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  nextVersions      InternalDocument[] @relation("DocumentVersions")
+  lastReviewedAt  DateTime?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  assessments ImpactAssessment[]
+
+
+  @@index([orgId])
+  @@index([previousVersionId])
+  @@index([orgId, isLatestVersion])
+}
+
+model Regulation {
+  id           String   @id @default(uuid())
+  jurisdiction String   // EG, UAE, SA, EU
+  title        String
+  sourceUrl    String
+  contentText  String   @db.Text
+  obligations  Json?
+  publishedAt  DateTime
+  detectedAt   DateTime @default(now())
+  createdAt    DateTime @default(now())
+
+  assessments     ImpactAssessment[]
+  obligationsList Obligation[]
+  orgDismissals   RegulationOrgDismissal[]
+
+  @@unique([sourceUrl, jurisdiction], name: "regulation_source_unique")
+}
+
+model RegulationSource {
+  id            String              @id @default(uuid())
+  name          String              // e.g. "US Federal Register", "EUR-Lex"
+  type          String              // "regulatory_website", "legal_publication"
+  jurisdiction  String              // "US", "EU"
+  url           String
+  active        Boolean             @default(true)
+  orgId         String?
+  org           Organization?       @relation(fields: [orgId], references: [id])
+  createdAt     DateTime            @default(now())
+  updatedAt     DateTime            @updatedAt
+  versions      RegulationVersion[]
+  changes       RegulationChange[]
+
+  @@index([orgId])
+}
+
+model RegulationVersion {
+  id                 String              @id @default(uuid())
+  regulationSourceId String
+  regulationSource   RegulationSource    @relation(fields: [regulationSourceId], references: [id], onDelete: Cascade)
+  version            String              // e.g. "v2026-06-22"
+  title              String
+  checksum           String              // SHA-256 of raw contents
+  rawHtmlSnapshot    String              @db.Text
+  normalizedText     String              @db.Text
+  publicationDate    DateTime
+  effectiveDate      DateTime?
+  createdAt          DateTime            @default(now())
+
+  sections           RegulationSection[]
+  obligations        Obligation[]
+  changesFrom        RegulationChange[]  @relation("OldVersion")
+  changesTo          RegulationChange[]  @relation("NewVersion")
+
+  @@index([regulationSourceId])
+}
+
+model RegulationChange {
+  id                 String             @id @default(uuid())
+  regulationSourceId String
+  regulationSource   RegulationSource   @relation(fields: [regulationSourceId], references: [id], onDelete: Cascade)
+  oldVersionId       String?
+  oldVersion         RegulationVersion? @relation("OldVersion", fields: [oldVersionId], references: [id], onDelete: SetNull)
+  newVersionId       String
+  newVersion         RegulationVersion  @relation("NewVersion", fields: [newVersionId], references: [id], onDelete: Cascade)
+  changeType         String             // "NEW", "UPDATED", "REMOVED"
+  detectedAt         DateTime           @default(now())
+  description        String?            @db.Text
+
+  @@index([regulationSourceId])
+  @@index([oldVersionId])
+  @@index([newVersionId])
+}
+
+model RegulationSection {
+  id                  String              @id @default(uuid())
+  regulationVersionId String
+  regulationVersion   RegulationVersion   @relation(fields: [regulationVersionId], references: [id], onDelete: Cascade)
+  parentId            String?
+  parent              RegulationSection?  @relation("SectionHierarchy", fields: [parentId], references: [id], onDelete: Cascade)
+  children            RegulationSection[] @relation("SectionHierarchy")
+  title               String
+  type                String              // SECTION, ARTICLE, CLAUSE, PARAGRAPH
+  textContent         String              @db.Text
+  order               Int
+  createdAt           DateTime            @default(now())
+
+  @@index([regulationVersionId])
+  @@index([parentId])
+}
+
+model Obligation {
+  id                  String             @id @default(uuid())
+  regulationId        String?
+  regulation          Regulation?        @relation(fields: [regulationId], references: [id])
+  regulationVersionId String?
+  regulationVersion   RegulationVersion? @relation(fields: [regulationVersionId], references: [id], onDelete: Cascade)
+  title               String
+  description         String             @db.Text
+  category            ObligationCategory @default(Other)
+  severity            Severity           @default(LOW)
+  articleReference    String             @default("")
+  confidence          Float              @default(1.0)
+  createdAt           DateTime           @default(now())
+  updatedAt           DateTime           @updatedAt
+
+  assessments         ImpactAssessment[]
+  embeddings          Embedding[]
+
+  @@index([regulationId])
+  @@index([regulationVersionId])
+}
+
+model ImpactAssessment {
+  id               String   @id @default(uuid())
+  orgId            String
+  org              Organization @relation(fields: [orgId], references: [id])
+  regulationId     String
+  regulation       Regulation @relation(fields: [regulationId], references: [id])
+  documentId       String
+  document         InternalDocument @relation(fields: [documentId], references: [id])
+  obligationId     String?
+  obligation       Obligation? @relation(fields: [obligationId], references: [id], onDelete: SetNull)
+  isAffected       Boolean
+  urgency          String?  // low, medium, high, critical
+  affectedSections String[]
+  reason           String?  @db.Text
+  reasoning        String?  @db.Text
+  suggestedAction  String?  @db.Text
+  aiConfidence     Float?
+  status           String   @default("pending") // pending, processing, completed, failed, needs_review, approved, rejected
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  tasks            RemediationTask[]
+  reviewedById     String?
+  reviewedBy       User?    @relation("UserReviews", fields: [reviewedById], references: [id])
+  reviewedAt       DateTime?
+  reviewNotes      String?  @db.Text
+
+  @@index([orgId])
+  @@index([regulationId])
+  @@index([documentId])
+  @@index([obligationId])
+  @@index([reviewedById])
+}
+
+model Embedding {
+  id           String      @id @default(uuid())
+  entityType   String      // "Obligation", "Document", "RegulationSection"
+  entityId     String
+  provider     String      @default("openai")
+  vector       Unsupported("vector(1536)")
+  createdAt    DateTime    @default(now())
+
+  obligation   Obligation? @relation(fields: [entityId], references: [id], onDelete: Cascade)
+
+  @@index([entityType, entityId])
+}
+
+model WebhookEvent {
+  id          String   @id
+  type        String
+  processedAt DateTime @default(now())
+}
+
+model RegulationOrgDismissal {
+  id           String       @id @default(uuid())
+  orgId        String
+  org          Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  regulationId String
+  regulation   Regulation   @relation(fields: [regulationId], references: [id], onDelete: Cascade)
+  createdAt    DateTime     @default(now())
+
+  @@unique([orgId, regulationId])
+  @@index([orgId])
+  @@index([regulationId])
+}
+
+model NotificationPreference {
+  id             String   @id @default(uuid())
+  userId         String   @unique
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  emailDigest    Boolean  @default(true)
+  emailImmediate Boolean  @default(true)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+}
+
+model PromptExecution {
+  id             String   @id @default(uuid())
+  promptVersion  String
+  model          String
+  temperature    Float
+  tokensUsed     Int
+  costEstimate   Float
+  outputValid    Boolean
+  error          String?  @db.Text
+  timestamp      DateTime @default(now())
+}
+
+model RemediationTask {
+  id           String   @id @default(uuid())
+  assessmentId String
+  assessment   ImpactAssessment @relation(fields: [assessmentId], references: [id])
+  assignedToId String?
+  assignedTo   User?    @relation(fields: [assignedToId], references: [id])
+  title        String
+  description  String   @db.Text
+  status       String   @default("pending") // pending, in_progress, completed, dismissed
+  urgency      String   @default("medium")
+  dueDate      DateTime?
+  completedAt  DateTime?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+  comments     TaskComment[]
+
+  @@index([assessmentId])
+  @@index([assignedToId])
+}
+
+model AuditLog {
+  id           String   @id @default(uuid())
+  orgId        String
+  org          Organization @relation(fields: [orgId], references: [id])
+  userId       String?
+  user         User?    @relation(fields: [userId], references: [id])
+  action       String   // DOCUMENT_UPLOADED, DOCUMENT_DELETED, TASK_ASSIGNED, etc.
+  entityType   String   // Document, Regulation, Task, etc.
+  entityId     String?
+  metadata     Json?
+  ipAddress    String?
+  previousHash String?  // SHA-256 hash of previous audit log for chaining
+  hash         String?  // SHA-256 hash for immutable log chaining
+  createdAt    DateTime @default(now())
+
+  @@index([orgId])
+  @@index([userId])
+  @@index([createdAt])
+}
+
+model UsageMetric {
+  id        String   @id @default(uuid())
+  orgId     String
+  org       Organization @relation(fields: [orgId], references: [id])
+  type      String   // DOCUMENTS_UPLOADED, STORAGE_CONSUMED, AI_REQUESTS, API_REQUESTS
+  value     Int
+  createdAt DateTime @default(now())
+
+  @@index([orgId])
+}
+
+model Subscription {
+  id                 String   @id @default(uuid())
+  orgId              String   @unique
+  org                Organization @relation(fields: [orgId], references: [id])
+  stripeId           String?
+  plan               Plan     @default(free)
+  status             String   @default("active")
+  currentPeriodStart DateTime @default(now())
+  currentPeriodEnd   DateTime @default(now())
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  @@index([orgId])
+}
+
+model TaskComment {
+  id        String          @id @default(uuid())
+  taskId    String
+  task      RemediationTask @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  orgId     String
+  org       Organization    @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  authorId  String
+  author    User            @relation(fields: [authorId], references: [id])
+  body      String          @db.Text
+  createdAt DateTime        @default(now())
+  updatedAt DateTime        @updatedAt
+
+  @@index([taskId])
+  @@index([orgId])
+  @@index([authorId])
+}
+
+model Notification {
+  id        String       @id @default(uuid())
+  orgId     String
+  org       Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  userId    String
+  user      User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type      String
+  title     String
+  body      String       @db.Text
+  metadata  Json?
+  readAt    DateTime?
+  createdAt DateTime     @default(now())
+
+  @@index([orgId])
+  @@index([userId])
+  @@index([createdAt])
+}
+
+model Report {
+  id          String       @id @default(uuid())
+  orgId       String
+  org         Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  type        String       // COMPLIANCE_SUMMARY, OPEN_TASKS, OVERDUE_TASKS, IMPACT_ASSESSMENTS, REGULATORY_CHANGES, AUDIT_ACTIVITY, SLA_PERFORMANCE
+  status      String       @default("pending") // pending, processing, completed, failed
+  generatedBy String?      // userId
+  fileUrl     String?
+  startedAt   DateTime     @default(now())
+  completedAt DateTime?
+  failedAt    DateTime?
+  error       String?      @db.Text
+
+  @@index([orgId])
+}
+
